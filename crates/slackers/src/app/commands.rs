@@ -2,13 +2,17 @@
 //! Message has a command, so `:map` can reach anything a key does.
 
 use slackers_model::ConversationKind;
-use slackers_slack::Connection;
+use slackers_slack::signin::FoundWorkspace;
+use slackers_slack::{Connection, Credentials};
 use wcgw_kit::hl::Group;
 use wcgw_kit::keymap::{Mode, Topic};
 use wcgw_kit::shell::{Choice as Pick, Command, Invocation, Pick as Picked, Picker, Segment, Side};
 
 use super::workspace::{Choice, LinkKind};
-use super::{Effect, Effects, Kit, Phase, Slackers, Target, slack};
+use super::{
+    BrowserCookies, Effect, Effects, Io, Kit, PendingChoice, Phase, Slackers, Target, WorkspaceKey,
+    slack,
+};
 use crate::config::VirtualWorkspace;
 use crate::hl::{ACCENT, ALERT, BUTTON, DIM, LIVE, PRIMARY_BUTTON, READ, RECONNECTING, UNREAD};
 use crate::icons;
@@ -129,6 +133,29 @@ pub(super) fn install(kit: &mut Kit) {
                 .map(|virtual_workspace| virtual_workspace.name.clone())
                 .collect(),
             _ => Vec::new(),
+        }),
+        Command::<Slackers>::new("signin", 5, |app, kit, line| {
+            acting(app, kit, |app, kit| app.sign_in(kit, line))
+        })
+        .bang()
+        .help("signin WORKSPACE: sign in via a browser window (:signin! prompts for token and cookies)")
+        .complete(|app, _, before, _| {
+            if before.is_empty() {
+                app.workspace_completions(true)
+            } else {
+                Vec::new()
+            }
+        }),
+        Command::<Slackers>::new("signout", 5, |app, kit, line| {
+            acting(app, kit, |app, kit| app.sign_out(kit, line))
+        })
+        .help("signout WORKSPACE: end the Workspace's session with Slack and delete its credentials")
+        .complete(|app, _, before, _| {
+            if before.is_empty() {
+                app.workspace_completions(false)
+            } else {
+                Vec::new()
+            }
         }),
     ];
     for command in commands {
@@ -415,10 +442,242 @@ impl Slackers {
             ));
         };
         virtual_workspace.channels.remove(listed);
+        // Remove from Virtual Workspace ends here; below are :signin and :signout helpers.
         if virtual_workspace.channels.is_empty() {
             self.virtual_workspaces.remove(at);
         }
         Ok(())
+    }
+
+    /// Workspace labels for `:signin` / `:signout` completion; when `signed_out_first`, signed-out ones come first.
+    fn workspace_completions(&self, signed_out_first: bool) -> Vec<String> {
+        let mut labels: Vec<(bool, String)> = self
+            .workspaces
+            .iter()
+            .map(|(_, sign_in)| {
+                let signed_out = matches!(sign_in.phase, Phase::SignedOut | Phase::Failed(_))
+                    || matches!(&sign_in.phase, Phase::Ready(ws) if ws.signed_out);
+                (!signed_out, sign_in.label.clone())
+            })
+            .collect();
+        if signed_out_first {
+            labels.sort_by_key(|(not_signed_out, _)| *not_signed_out);
+        }
+        labels.into_iter().map(|(_, label)| label).collect()
+    }
+
+    /// Resolves the Workspace named by `args` for `:signin` or `:signout`.
+    fn resolve_workspace(&self, args: &str, command: &str) -> Result<WorkspaceKey, String> {
+        let name = args.trim();
+        if name.is_empty() {
+            if self.workspaces.len() == 1 {
+                return Ok(WorkspaceKey::nth(0));
+            }
+            if command == "signin" {
+                let signed_out: Vec<WorkspaceKey> = self
+                    .workspaces
+                    .iter()
+                    .filter(|(_, sign_in)| {
+                        matches!(sign_in.phase, Phase::SignedOut | Phase::Failed(_))
+                            || matches!(&sign_in.phase, Phase::Ready(ws) if ws.signed_out)
+                    })
+                    .map(|(key, _)| key)
+                    .collect();
+                if let [only] = signed_out.as_slice() {
+                    return Ok(*only);
+                }
+            }
+            return Err(format!("usage: :{command} WORKSPACE"));
+        }
+        self.workspaces
+            .find_label(name)
+            .ok_or_else(|| format!("no workspace is called {name}"))
+    }
+
+    /// `:signin [WORKSPACE]` (or `:signin!` to prompt for token and cookies directly).
+    fn sign_in(&mut self, kit: &mut Kit, line: Invocation<'_>) -> Result<Effects, String> {
+        let key = self.resolve_workspace(line.args, "signin")?;
+        let label = self.workspaces.label(key).to_owned();
+        if self.signing_in.contains(&key) {
+            return Err(format!("already signing in to {label}"));
+        }
+        if line.bang {
+            self.prompt_sign_in(kit, key, None);
+            return Ok(Vec::new());
+        }
+        self.signing_in.insert(key);
+        kit.info(format!(
+            "opening browser for {label}… cancel any prompt to open the Slack app"
+        ));
+        Ok(vec![Effect::App(Io::StartBrowserSignIn(key))])
+    }
+
+    /// `:signout [WORKSPACE]`: ends the Workspace's session with Slack and deletes its credentials.
+    fn sign_out(&mut self, kit: &mut Kit, line: Invocation<'_>) -> Result<Effects, String> {
+        let key = self.resolve_workspace(line.args, "signout")?;
+        let label = self.workspaces.label(key).to_owned();
+        self.signing_in.remove(&key);
+        if self
+            .pending_choice
+            .as_ref()
+            .is_some_and(|pending| pending.workspace == key)
+        {
+            self.pending_choice = None;
+        }
+        self.activity.clear(key);
+        self.held_notifications
+            .retain(|(workspace, ..)| *workspace != key);
+        self.outbox
+            .retain(|outgoing| outgoing.place.conversation.workspace != key);
+        self.commands_sent
+            .retain(|(_, place, _)| place.conversation.workspace != key);
+        self.edits_sent
+            .retain(|(place, ..)| place.conversation.workspace != key);
+        self.workspaces.set_phase(key, Phase::SignedOut);
+        self.list_sidebar();
+        kit.info(format!("signing out of {label}…"));
+        Ok(vec![Effect::App(Io::SignOut {
+            workspace: key,
+            label,
+        })])
+    }
+
+    /// Asks for `workspace`'s token, `d` cookie and optional `d-s` cookie in masked command-line prompts.
+    pub(super) fn prompt_sign_in(
+        &mut self,
+        kit: &mut Kit,
+        workspace: WorkspaceKey,
+        note: Option<String>,
+    ) {
+        let label = self.workspaces.label(workspace).to_owned();
+        if let Some(note) = note {
+            kit.warn(note);
+        }
+        kit.prompt(
+            format!("{label} xoxc- token: "),
+            true,
+            move |app, kit, token| {
+                let token = token.trim().to_owned();
+                if token.is_empty() {
+                    kit.info("sign-in cancelled");
+                    return Vec::new();
+                }
+                let label = app.workspaces.label(workspace).to_owned();
+                kit.prompt(format!("{label} d cookie: "), true, move |app, kit, d| {
+                    let d = d.trim().to_owned();
+                    if d.is_empty() {
+                        kit.info("sign-in cancelled");
+                        return Vec::new();
+                    }
+                    let label = app.workspaces.label(workspace).to_owned();
+                    kit.prompt(
+                        format!("{label} d-s cookie (optional, Enter to skip): "),
+                        true,
+                        move |app, kit, d_s| {
+                            let d_s = d_s.trim().to_owned();
+                            let d_s = (!d_s.is_empty()).then_some(d_s);
+                            let credentials = Credentials::new(token, &d, d_s.as_deref());
+                            app.submit_credentials(kit, workspace, credentials)
+                        },
+                    );
+                    Vec::new()
+                });
+                Vec::new()
+            },
+        );
+    }
+
+    /// Handles the Workspaces read from the browser window: proceeds directly when there is one, or asks the user
+    /// which Workspace the label stands for when there are several.
+    pub(super) fn browser_signed_in(
+        &mut self,
+        kit: &mut Kit,
+        workspace: WorkspaceKey,
+        mut workspaces: Vec<FoundWorkspace>,
+        cookies: BrowserCookies,
+    ) -> Effects {
+        match workspaces.len() {
+            0 => {
+                self.signing_in.remove(&workspace);
+                let label = self.workspaces.label(workspace).to_owned();
+                kit.error(format!(
+                    "couldn't sign in to {label}: no Workspace token found"
+                ));
+                Vec::new()
+            }
+            1 => {
+                let only = workspaces.remove(0);
+                let credentials = only.into_credentials(&cookies.d, cookies.d_s.as_deref());
+                self.submit_credentials(kit, workspace, credentials)
+            }
+            _ => {
+                self.signing_in.remove(&workspace);
+                let label = self.workspaces.label(workspace).to_owned();
+                let choices: Vec<Pick<Target>> = workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, found)| {
+                        let mut row = vec![(found.name.clone(), Group::NORMAL_FLOAT)];
+                        if let Some(url) = &found.url {
+                            row.push((format!("  {url}"), DIM));
+                        }
+                        Pick {
+                            label: row,
+                            text: format!("{} {}", found.name, found.url.as_deref().unwrap_or("")),
+                            pick: Picked::Target(Target::ChooseWorkspace(index)),
+                        }
+                    })
+                    .collect();
+                self.pending_choice = Some(PendingChoice {
+                    workspace,
+                    choices: workspaces,
+                    cookies,
+                });
+                let picker = Picker::list(
+                    format!("Which Workspace is {label}?"),
+                    choices,
+                    "No matching Workspace",
+                );
+                kit.open_picker(self, picker)
+            }
+        }
+    }
+
+    /// Completes choosing a Workspace from the multi-Workspace sign-in picker.
+    pub(super) fn choose_workspace(
+        &mut self,
+        kit: &mut Kit,
+        index: usize,
+    ) -> Result<Effects, String> {
+        let pending = self
+            .pending_choice
+            .take()
+            .ok_or("no sign-in is waiting for a choice")?;
+        let chosen = pending
+            .choices
+            .into_iter()
+            .nth(index)
+            .ok_or("that Workspace is no longer offered")?;
+        let credentials =
+            chosen.into_credentials(&pending.cookies.d, pending.cookies.d_s.as_deref());
+        Ok(self.submit_credentials(kit, pending.workspace, credentials))
+    }
+
+    /// Sends `credentials` to be verified with Slack and stored in the keyring if accepted.
+    fn submit_credentials(
+        &mut self,
+        kit: &mut Kit,
+        workspace: WorkspaceKey,
+        credentials: Credentials,
+    ) -> Effects {
+        let label = self.workspaces.label(workspace).to_owned();
+        self.signing_in.insert(workspace);
+        kit.info(format!("checking credentials for {label}…"));
+        vec![Effect::App(Io::VerifyAndSave {
+            workspace,
+            label,
+            credentials,
+        })]
     }
 
     /// The picker over every Conversation the sidebar lists, by name and Workspace, fzf-style.
@@ -470,7 +729,12 @@ impl Slackers {
                     "signing in".to_owned(),
                     Standing::Connecting,
                 ),
-                Phase::Failed(_) => (icons::ALERT, "signed out".to_owned(), Standing::Down),
+                Phase::SignedOut | Phase::Failed(_) => {
+                    (icons::ALERT, "signed out".to_owned(), Standing::Down)
+                }
+                Phase::Ready(workspace) if workspace.signed_out => {
+                    (icons::ALERT, "signed out".to_owned(), Standing::Down)
+                }
                 Phase::Ready(workspace) => match workspace.connection {
                     Some(Connection::Live) => continue,
                     None => (

@@ -6,9 +6,8 @@ use std::sync::Arc;
 /// underneath is shared, and two errors are the same when they say the same.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
-    /// Slack no longer accepts the credentials, typically because the browser session they came from ended or
-    /// its `d` cookie was replaced. Copy fresh ones from the browser.
-    #[error("slack no longer accepts these credentials; copy a fresh d cookie from the browser")]
+    /// Slack no longer accepts the credentials, typically because the session ended or was revoked.
+    #[error("slack no longer accepts these credentials")]
     SignedOut,
     /// Slack answered, but refused: `code` is its error code, such as `channel_not_found`.
     #[error("slack refused {method}: {code}")]

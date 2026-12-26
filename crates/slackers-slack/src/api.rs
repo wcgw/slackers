@@ -138,6 +138,23 @@ impl Api {
         Err(Error::refused(method, "ratelimited"))
     }
 
+    /// Checks that Slack accepts these credentials (`auth.test`).
+    pub(crate) async fn verify(&self) -> Result<(), Error> {
+        let _: serde::de::IgnoredAny = self.call("auth.test", &[]).await?;
+        Ok(())
+    }
+
+    /// Ends this session with Slack (`auth.signout`). An already signed-out session counts as done.
+    pub(crate) async fn sign_out(&self) -> Result<(), Error> {
+        match self
+            .call::<serde::de::IgnoredAny>("auth.signout", &[])
+            .await
+        {
+            Ok(_) | Err(Error::SignedOut) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Signs in and lists the user's Conversations and Followed Threads with what's Unread in each.
     pub(crate) async fn snapshot(&self) -> Result<Snapshot, Error> {
         let auth: AuthTest = self.call("auth.test", &[]).await?;

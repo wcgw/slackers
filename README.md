@@ -42,45 +42,41 @@ or `cargo build --release` and run `target/release/slackers`.
 
 ## Sign in
 
-slackers signs in to each Workspace as Slack's web client does, with your browser session's credentials: a token per
-Workspace and the session's `d` cookie, shared by every Workspace (see
-[ADR 0001](docs/adr/0001-slack-session-token-auth.md) for why). They grant full access to your account: treat them as
-passwords. slackers reads them from your system keyring, never from a file.
+slackers signs in to each Workspace as Slack's web client does, with a Slack session of its own (see
+[ADR 0001](docs/adr/0001-slack-session-token-auth.md) and
+[ADR 0004](docs/adr/0004-a-slack-session-of-its-own.md)). Credentials live only in your system keyring, never in a
+file.
 
-### Find the token and the cookies
+List your Workspaces in `config.toml` (below), start slackers, and run:
 
-1. In your browser, sign in to every Workspace you want, then open <https://app.slack.com>.
+```vim
+:signin WORKSPACE
+```
+
+slackers opens a Chromium-based browser window (Chrome, Chromium, Brave, Edge or Vivaldi; set `browser = "…"` in
+`config.toml` to name one) on Slack's sign-in page in a fresh, empty profile. Sign in there as usual (SSO, 2FA,
+passkeys). If the browser asks to open the Slack desktop app, cancel that prompt. slackers opens the web client
+in the same browser once Slack sets its session cookie. If you stay on the launch page, choose **Use Slack in your
+browser** there.
+
+Once the web client loads, slackers reads that Workspace's `xoxc-` token and Slack's `d` cookie (and `d-s`, when
+present), closes the window, deletes the profile, checks the credentials with Slack, stores them in the keyring and
+signs in. Each Workspace gets its own Slack session, so signing in or out in your regular browser doesn't disturb
+slackers.
+
+`:signout WORKSPACE` ends that Workspace's session with Slack and deletes its credentials from the keyring.
+
+### Without a browser (or over SSH)
+
+Without a Chromium-based browser or a display (or with `:signin! WORKSPACE`), `:signin` asks for the token and
+cookies in masked prompts and stores them in the keyring itself. To copy them from another browser:
+
+1. In your browser, sign in to the Workspace, then open <https://app.slack.com>.
 2. Open the developer tools.
-3. **Tokens** (`xoxc-…`, one per Workspace): in the console, run
+3. **Token** (`xoxc-…`): in the console, run
    `Object.values(JSON.parse(localStorage.localConfig_v2).teams).map(t => [t.name, t.token])`.
 4. **Cookies**: under the site's storage, in the cookies for `.slack.com`, copy the value of `d` (`xoxd-…`) and, if
    there is one, `d-s`.
-
-They all belong to the same browser session. Logging out, or signing in to another Workspace in that browser, replaces
-the `d` cookie: when slackers says it's signed out, store a fresh one.
-
-### Store them
-
-Each token is stored under the label you give its Workspace in the config (below), such as `cncf`. Each command
-prompts for the secret, which keeps it out of your shell's history.
-
-**Linux** (Secret Service):
-
-```sh
-secret-tool store --label='slackers d cookie'   service slackers key d-cookie
-secret-tool store --label='slackers d-s cookie' service slackers key d-s-cookie   # only if your browser has one
-secret-tool store --label='slackers cncf token' service slackers key token workspace cncf
-```
-
-**macOS** (login Keychain):
-
-```sh
-security add-generic-password -U -s slackers -a d-cookie -w
-security add-generic-password -U -s slackers -a d-s-cookie -w   # only if your browser has one
-security add-generic-password -U -s slackers -a token:cncf -w
-```
-
-Repeat the token line for every Workspace, with its label.
 
 ## Configure
 
@@ -89,6 +85,9 @@ Repeat the token line for every Workspace, with its label.
 ```toml
 # Workspaces to sign in to, by their label in the keyring, in sidebar order.
 workspaces = ["redhat", "cncf"]
+
+# Optional: Chromium-based browser to open for :signin.
+# browser = "chromium"
 
 [[virtual_workspace]]
 name = "Kuadrant"

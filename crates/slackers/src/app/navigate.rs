@@ -84,6 +84,7 @@ impl Slackers {
                 };
                 Ok(vec![slack(place.conversation.workspace, request)])
             }
+            Target::ChooseWorkspace(index) => self.choose_workspace(kit, index),
         }
     }
 

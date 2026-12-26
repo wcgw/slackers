@@ -264,6 +264,8 @@ pub enum Update {
     Live(LiveEvent),
     /// The live connection came up or dropped.
     Connection(Connection),
+    /// Slack refused the credentials after sign-in: the Workspace is signed out.
+    SignedOut,
 }
 
 /// The user's view of a Workspace when signing in.
@@ -800,7 +802,11 @@ async fn serve(api: &Api, request: Request, workspace: &WorkspaceId, notify: &No
             up_to,
         } => {
             if let Err(error) = api.mark(&conversation, up_to).await {
-                tracing::warn!(%error, %conversation, "couldn't move the read marker");
+                if error == Error::SignedOut {
+                    notify(Update::SignedOut);
+                } else {
+                    tracing::warn!(%error, %conversation, "couldn't move the read marker");
+                }
             }
         }
         Request::MarkThread {
@@ -809,7 +815,11 @@ async fn serve(api: &Api, request: Request, workspace: &WorkspaceId, notify: &No
             up_to,
         } => {
             if let Err(error) = api.mark_thread(&conversation, parent, up_to).await {
-                tracing::warn!(%error, %conversation, "couldn't move a thread's read marker");
+                if error == Error::SignedOut {
+                    notify(Update::SignedOut);
+                } else {
+                    tracing::warn!(%error, %conversation, "couldn't move a thread's read marker");
+                }
             }
         }
     }

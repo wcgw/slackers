@@ -57,6 +57,13 @@ pub(crate) async fn follow(
         .await
         {
             Ok(()) => tracing::info!("slack closed the live connection"),
+            Err(tungstenite::Error::Http(response))
+                if matches!(response.status().as_u16(), 401 | 403) =>
+            {
+                tracing::warn!(status = %response.status(), "slack refused the live connection");
+                notify(Update::SignedOut);
+                return;
+            }
             // The error never includes the URL, which carries the token.
             Err(error) => tracing::warn!(%error, "live connection to slack failed"),
         }

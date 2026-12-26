@@ -7,25 +7,49 @@ use slackers_model::{
     Author, ConversationId, ConversationKind, Happened, Inline, MessageRef, ReactionChange,
     Timeline, UserId,
 };
-use slackers_slack::{EmojiList, LiveEvent, Snapshot, Update};
+use slackers_slack::{EmojiList, Error, LiveEvent, Snapshot, Update};
 
 use super::workspace::describe;
 use super::{
-    ConversationRef, Effect, Effects, Following, HELD_NOTIFICATIONS, Kit, Phase, Place, Slackers,
-    Started, Workspace, WorkspaceKey, slack,
+    ConversationRef, Effect, Effects, Following, HELD_NOTIFICATIONS, Io, Kit, Phase, Place,
+    Slackers, Started, Workspace, WorkspaceKey, slack,
 };
 use crate::draft::References;
 use crate::sidebar::{Item, Section};
 use crate::typing::TYPING_FOR;
 
 impl Slackers {
+    /// Notes that Slack refused `key`'s credentials: marks the Workspace signed out and stops its Session.
+    fn note_if_signed_out(&mut self, key: WorkspaceKey, error: &Error, effects: &mut Effects) {
+        if *error == Error::SignedOut {
+            self.mark_workspace_signed_out(key, effects);
+        }
+    }
+
+    fn mark_workspace_signed_out(&mut self, key: WorkspaceKey, effects: &mut Effects) {
+        if let Some(workspace) = self.workspaces.get_mut(key)
+            && !workspace.signed_out
+        {
+            workspace.signed_out = true;
+            effects.push(Effect::App(Io::Disconnect(key)));
+        }
+    }
+
     pub(super) fn slack(&mut self, kit: &mut Kit, key: WorkspaceKey, update: Update) -> Effects {
         let mut effects = Vec::new();
+        let label = self.workspaces.label(key).to_owned();
         match update {
             Update::Ready(snapshot) => effects.extend(self.ready(kit, key, *snapshot)),
+            Update::SignInFailed(Error::SignedOut) => {
+                self.workspaces.set_phase(key, Phase::SignedOut);
+            }
             Update::SignInFailed(error) => {
                 self.workspaces
                     .set_phase(key, Phase::Failed(error.to_string()));
+            }
+            Update::SignedOut => {
+                self.mark_workspace_signed_out(key, &mut effects);
+                kit.error(format!("{label}: {}", describe(&Error::SignedOut, &label)));
             }
             Update::Commands(offered) => {
                 if let Some(workspace) = self.workspaces.get_mut(key) {
@@ -56,9 +80,10 @@ impl Slackers {
                             .command()
                             .map(|(command, _)| command)
                             .unwrap_or_default();
+                        self.note_if_signed_out(key, &error, &mut effects);
                         kit.error(format!(
                             "couldn't run {command}, back in the draft: {}",
-                            describe(&error)
+                            describe(&error, &label)
                         ));
                         self.put_back(kit, &place, written);
                     }
@@ -86,9 +111,10 @@ impl Slackers {
                         }
                     }
                     Err(error) => {
+                        self.note_if_signed_out(key, &error, &mut effects);
                         kit.error(format!(
                             "not edited, back in the composer: {}",
-                            describe(&error)
+                            describe(&error, &label)
                         ));
                         let mut references = References::default();
                         let text = written.text.clone();
@@ -120,10 +146,11 @@ impl Slackers {
                     ReactionChange::Added => "react with",
                     ReactionChange::Removed => "take back",
                 };
+                self.note_if_signed_out(key, &error, &mut effects);
                 kit.error(format!(
                     "couldn't {what} :{}:: {}",
                     emoji.name,
-                    describe(&error)
+                    describe(&error, &label)
                 ));
             }
             Update::Reacted { result: Ok(()), .. } => {}
@@ -132,10 +159,11 @@ impl Slackers {
                 result: Err(error),
                 ..
             } => {
+                self.note_if_signed_out(key, &error, &mut effects);
                 kit.error(format!(
                     "couldn't press {}: {}",
                     button.label,
-                    describe(&error)
+                    describe(&error, &label)
                 ));
             }
             // What pressing it did arrives live.
@@ -159,6 +187,10 @@ impl Slackers {
                         self.activity.received(key, cursor, page)
                     }
                     Err(error) => {
+                        self.note_if_signed_out(key, &error, &mut effects);
+                        if error == Error::SignedOut {
+                            kit.error(format!("{label}: {}", describe(&error, &label)));
+                        }
                         tracing::warn!(%error, "couldn't load activity");
                         self.activity.failed(key)
                     }
@@ -170,10 +202,14 @@ impl Slackers {
                 ts,
                 result,
             } => {
-                let message = result.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "couldn't fetch a message");
-                    None
-                });
+                let message = match result {
+                    Ok(message) => message,
+                    Err(error) => {
+                        self.note_if_signed_out(key, &error, &mut effects);
+                        tracing::warn!(%error, "couldn't fetch a message");
+                        None
+                    }
+                };
                 if let Some(message) = &message
                     && let Some(workspace) = self.workspaces.get_mut(key)
                 {
@@ -205,7 +241,10 @@ impl Slackers {
                         let timeline = workspace.timelines.entry(conversation.clone()).or_default();
                         timeline.add_history(page.messages, page.has_more);
                     }
-                    Err(error) => kit.error(describe(&error)),
+                    Err(error) => {
+                        kit.error(describe(&error, &label));
+                        self.note_if_signed_out(key, &error, &mut effects);
+                    }
                 }
                 let conversation = ConversationRef {
                     workspace: key,
@@ -232,7 +271,10 @@ impl Slackers {
                             .or_insert_with(|| Timeline::thread(parent))
                             .add_history(messages, false);
                     }
-                    Err(error) => kit.error(describe(&error)),
+                    Err(error) => {
+                        kit.error(describe(&error, &label));
+                        self.note_if_signed_out(key, &error, &mut effects);
+                    }
                 }
             }
             Update::Posted {
@@ -263,7 +305,11 @@ impl Slackers {
                         workspace.add(&conversation, message);
                     }
                     Err(error) => {
-                        kit.error(format!("not sent, back in the draft: {}", describe(&error)));
+                        self.note_if_signed_out(key, &error, &mut effects);
+                        kit.error(format!(
+                            "not sent, back in the draft: {}",
+                            describe(&error, &label)
+                        ));
                         self.put_back(kit, &outgoing.place, outgoing.written);
                     }
                 }
@@ -293,9 +339,10 @@ impl Slackers {
                     }
                 }
                 Err(error) => {
+                    self.note_if_signed_out(key, &error, &mut effects);
                     kit.error(format!(
                         "couldn't list everyone who reacted: {}",
-                        describe(&error)
+                        describe(&error, &label)
                     ));
                 }
             },
@@ -305,10 +352,20 @@ impl Slackers {
                 };
                 workspace.finding = None;
                 // Counted as finding no one, so as not to ask again with every key.
-                let people = result.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "couldn't search for people");
-                    Vec::new()
-                });
+                let people = match result {
+                    Ok(people) => people,
+                    Err(error) => {
+                        let signed_out = error == Error::SignedOut;
+                        tracing::warn!(%error, "couldn't search for people");
+                        if signed_out {
+                            self.mark_workspace_signed_out(key, &mut effects);
+                        }
+                        Vec::new()
+                    }
+                };
+                let Some(workspace) = self.workspaces.get_mut(key) else {
+                    return effects;
+                };
                 workspace.found.insert(query, people);
                 kit.refresh_completion(self);
                 // The name may have grown while Slack searched.
@@ -645,7 +702,7 @@ impl Slackers {
                     .filter(|c| !in_virtual_workspaces.contains(c))
                     .map(Item::Conversation)
                     .collect(),
-                Phase::SigningIn | Phase::Failed(_) => Vec::new(),
+                Phase::SigningIn | Phase::SignedOut | Phase::Failed(_) => Vec::new(),
             };
             sections.push((Section::Workspace(key), conversations));
         }

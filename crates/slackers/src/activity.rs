@@ -220,6 +220,13 @@ impl Activity {
         self.fetching.remove(&id);
         self.messages.insert(id, message);
     }
+
+    /// Drops everything held for the Workspace at `key`, as when signing out or signing back in.
+    pub(crate) fn clear(&mut self, key: WorkspaceKey) {
+        self.feeds.remove(&key);
+        self.messages.retain(|(workspace, ..), _| *workspace != key);
+        self.fetching.retain(|(workspace, ..)| *workspace != key);
+    }
 }
 
 #[cfg(test)]

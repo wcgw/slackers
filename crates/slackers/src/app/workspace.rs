@@ -35,6 +35,8 @@ pub(crate) struct SignIn {
 pub(crate) enum Phase {
     SigningIn,
     Ready(Box<Workspace>),
+    /// Signed out, or no credentials stored yet: `:signin` brings it back.
+    SignedOut,
     /// It failed, for this reason.
     Failed(String),
 }
@@ -49,6 +51,8 @@ pub(crate) struct Workspace {
     pub(crate) me: UserId,
     /// Its live connection; `None` until that first comes up.
     pub(crate) connection: Option<Connection>,
+    /// Whether Slack refused its credentials after sign-in (`:signin` brings it back).
+    pub(crate) signed_out: bool,
     /// Its people, as far as they've been looked up.
     pub(crate) users: HashMap<UserId, slackers_slack::User>,
     requested_users: HashSet<UserId>,
@@ -174,18 +178,31 @@ impl Workspaces {
         self.0.get(key.0)
     }
 
+    /// The Workspace's label in the config and keyring, or `""` if `key` is out of range.
+    pub(crate) fn label(&self, key: WorkspaceKey) -> &str {
+        self.sign_in(key)
+            .map_or("", |sign_in| sign_in.label.as_str())
+    }
+
+    /// The Workspace with `label`, if listed.
+    pub(crate) fn find_label(&self, label: &str) -> Option<WorkspaceKey> {
+        self.iter()
+            .find(|(_, sign_in)| sign_in.label == label)
+            .map(|(key, _)| key)
+    }
+
     /// The Workspace at `key`, once signed in to.
     pub(crate) fn get(&self, key: WorkspaceKey) -> Option<&Workspace> {
         match &self.sign_in(key)?.phase {
             Phase::Ready(workspace) => Some(workspace),
-            Phase::SigningIn | Phase::Failed(_) => None,
+            Phase::SigningIn | Phase::SignedOut | Phase::Failed(_) => None,
         }
     }
 
     pub(crate) fn get_mut(&mut self, key: WorkspaceKey) -> Option<&mut Workspace> {
         match &mut self.0.get_mut(key.0)?.phase {
             Phase::Ready(workspace) => Some(workspace),
-            Phase::SigningIn | Phase::Failed(_) => None,
+            Phase::SigningIn | Phase::SignedOut | Phase::Failed(_) => None,
         }
     }
 
@@ -292,6 +309,7 @@ impl Workspace {
             icon: snapshot.icon,
             me: snapshot.me,
             connection: None,
+            signed_out: false,
             users: HashMap::new(),
             requested_users: HashSet::new(),
             bots: HashMap::new(),
@@ -876,12 +894,10 @@ fn people_in(message: &Message) -> Vec<UserId> {
     author.into_iter().chain(mentioned).collect()
 }
 
-/// A Slack error, as the command line puts it.
-pub(crate) fn describe(error: &Error) -> String {
+/// A Slack error, as the command line puts it, naming the Workspace's `label` when signed out.
+pub(crate) fn describe(error: &Error, label: &str) -> String {
     match error {
-        Error::SignedOut => {
-            "signed out: copy a fresh d cookie from the browser into the keyring".to_owned()
-        }
+        Error::SignedOut => format!("signed out: :signin {label}"),
         other => other.to_string(),
     }
 }

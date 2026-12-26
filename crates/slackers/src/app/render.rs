@@ -258,9 +258,13 @@ impl Slackers {
                         Span::new(kit.icon(icons::LOADING), ACCENT),
                         sign_in.label.clone(),
                     ),
-                    Phase::Failed(_) => (
+                    Phase::SignedOut | Phase::Failed(_) => (
                         Span::new(kit.icon(icons::ALERT), ALERT),
                         sign_in.label.clone(),
+                    ),
+                    Phase::Ready(workspace) if workspace.signed_out => (
+                        Span::new(kit.icon(icons::ALERT), ALERT),
+                        workspace.name.clone(),
                     ),
                     Phase::Ready(workspace) => {
                         (workspace_marker(*key, workspace), workspace.name.clone())
@@ -365,21 +369,36 @@ impl Slackers {
     pub(super) fn render_sign_in(&mut self, kit: &mut Kit) {
         let mut lines = vec![Line::text("")];
         for (_, sign_in) in self.workspaces.iter() {
-            let (icon, group, said) = match &sign_in.phase {
+            let (icon, group, said, detail) = match &sign_in.phase {
                 Phase::SigningIn => (
                     icons::LOADING,
                     ACCENT,
                     format!("signing in to {}…", sign_in.label),
+                    None,
+                ),
+                Phase::Ready(workspace) if workspace.signed_out => (
+                    icons::ALERT,
+                    ALERT,
+                    format!("signed out of {}", workspace.name),
+                    Some(format!(":signin {}", sign_in.label)),
                 ),
                 Phase::Ready(workspace) => (
                     icons::SIGNED_IN,
                     ACTIVE,
                     format!("signed in to {}", workspace.name),
+                    None,
                 ),
-                Phase::Failed(_) => (
+                Phase::SignedOut => (
+                    icons::ALERT,
+                    ALERT,
+                    format!("signed out of {}", sign_in.label),
+                    Some(format!(":signin {}", sign_in.label)),
+                ),
+                Phase::Failed(reason) => (
                     icons::ALERT,
                     ALERT,
                     format!("couldn't sign in to {}", sign_in.label),
+                    Some(reason.clone()),
                 ),
             };
             lines.push(Line::Text(vec![
@@ -387,8 +406,8 @@ impl Slackers {
                 Span::new(kit.icon(icon), group),
                 Span::new(said, Group::NORMAL),
             ]));
-            if let Phase::Failed(reason) = &sign_in.phase {
-                lines.push(Line::Text(vec![Span::new(format!("    {reason}"), DIM)]));
+            if let Some(detail) = detail {
+                lines.push(Line::Text(vec![Span::new(format!("    {detail}"), DIM)]));
             }
         }
         let doc = kit.buffer_mut(self.sign_in_buffer).doc_mut();

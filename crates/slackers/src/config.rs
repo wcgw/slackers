@@ -23,6 +23,8 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value, value};
 pub(crate) struct Config {
     /// Workspaces to sign in to, by their name in the keyring, in sidebar order.
     pub(crate) workspaces: Vec<String>,
+    /// Chromium-based browser executable for `:signin`, when configured explicitly.
+    pub(crate) browser: Option<String>,
     pub(crate) virtual_workspaces: Vec<VirtualWorkspace>,
 }
 
@@ -105,6 +107,14 @@ impl Config {
             Some(item) => strings(item, "workspaces")?,
             None => Vec::new(),
         };
+        let browser = match document.get("browser") {
+            Some(item) => {
+                let value = item.as_str().context("browser must be a string")?;
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
         let mut virtual_workspaces = Vec::new();
         if let Some(item) = document.get("virtual_workspace") {
             let tables = item
@@ -134,6 +144,7 @@ impl Config {
         }
         Ok(Self {
             workspaces,
+            browser,
             virtual_workspaces,
         })
     }
@@ -260,6 +271,29 @@ channels = ["redhat#old"]
             "{error:#}"
         );
         assert!(Config::parse("workspaces = \"redhat\"").is_err());
+        assert!(Config::parse("browser = 42").is_err());
+        assert_eq!(
+            Config::parse("browser = \"brave\"\n").unwrap().browser,
+            Some("brave".into())
+        );
+    }
+
+    #[test]
+    fn rewriting_keeps_browser_setting() {
+        let sample = "workspaces = [\"redhat\"]\nbrowser = \"chromium\"\n";
+        let text = with_virtual_workspaces(
+            sample,
+            &[VirtualWorkspace {
+                name: "K".into(),
+                channels: vec![channel("redhat#k")],
+            }],
+        )
+        .unwrap();
+        assert!(text.contains("browser = \"chromium\""), "{text}");
+        assert_eq!(
+            Config::parse(&text).unwrap().browser,
+            Some("chromium".into())
+        );
     }
 
     #[test]

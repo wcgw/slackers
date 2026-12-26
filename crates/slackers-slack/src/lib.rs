@@ -10,6 +10,7 @@ mod download;
 mod error;
 mod mrkdwn;
 mod session;
+pub mod signin;
 mod socket;
 mod web;
 mod wire;

@@ -11,6 +11,7 @@
 
 mod activity;
 mod app;
+mod browser;
 mod config;
 mod credentials;
 mod draft;
@@ -63,6 +64,7 @@ fn main() -> Result<()> {
     tokio.block_on(runtime::run(
         labels,
         config.virtual_workspaces,
+        config.browser,
         credentials,
         config_path,
     ))?;

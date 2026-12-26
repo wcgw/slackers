@@ -10,6 +10,9 @@ publish.workspace = true
 anyhow.workspace = true
 emojis.workspace = true
 jiff.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 toml_edit.workspace = true
 ratatui.workspace = true
 slackers-model.workspace = true
@@ -18,11 +21,11 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-width.workspace = true
-# The shared Neovim look & feel, at its release tag (its D18).
-wcgw-kit = { git = "https://github.com/wcgw/wcgw-kit", tag = "v0.1.0" }
+# The shared Neovim look & feel; a path into the local checkout, to try what the kit has unreleased.
+wcgw-kit = { path = "../../../wcgw-kit/crates/wcgw-kit" }
 
 [dev-dependencies]
-wcgw-kit = { git = "https://github.com/wcgw/wcgw-kit", tag = "v0.1.0", features = ["testing"] }
+wcgw-kit = { path = "../../../wcgw-kit/crates/wcgw-kit", features = ["testing"] }
 
 [lints]
 workspace = true

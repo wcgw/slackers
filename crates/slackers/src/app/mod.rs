@@ -25,12 +25,14 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::time::SystemTime;
 
 use jiff::tz::TimeZone;
 use slackers_model::{Button, ConversationId, Message, Ts, UserId};
-use slackers_slack::{Request, Update};
+use slackers_slack::signin::FoundWorkspace;
+use slackers_slack::{Credentials, Request, Update};
 use wcgw_kit::BufferId;
 use wcgw_kit::app::Quitting;
 use wcgw_kit::doc::Document;
@@ -76,15 +78,71 @@ const COMMAND_POSTS_WITHIN: u64 = 15 * 1_000_000;
 /// How far Slack's clock, which times Messages, may be behind this one, in microseconds.
 const CLOCK_SKEW: u64 = 5 * 1_000_000;
 
+/// Session cookies captured during browser sign-in. [`Debug`] hides their values.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct BrowserCookies {
+    pub(crate) d: String,
+    pub(crate) d_s: Option<String>,
+}
+
+impl fmt::Debug for BrowserCookies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BrowserCookies { .. }")
+    }
+}
+
+/// Workspaces captured from a browser sign-in, waiting for the user to pick which one a label stands for.
+#[derive(Debug)]
+struct PendingChoice {
+    workspace: WorkspaceKey,
+    choices: Vec<FoundWorkspace>,
+    cookies: BrowserCookies,
+}
+
 /// What slackers' own work tells it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Msg {
     /// News from a Workspace's Session.
     Slack(WorkspaceKey, Update),
-    /// Signing in to `workspace` can't even start, for `reason`: its credentials aren't in the keyring, say.
+    /// No credentials are stored in the keyring for `workspace` yet: `:signin` brings it in.
+    NeedsSignIn(WorkspaceKey),
+    /// Signing in to `workspace` can't even start, for `reason`: the keyring tool failed, say.
     CantSignIn {
         workspace: WorkspaceKey,
         reason: String,
+    },
+    /// No Chromium-based browser or no graphical display is available for `:signin`: ask in masked prompts instead.
+    PromptSignIn {
+        workspace: WorkspaceKey,
+        note: Option<String>,
+    },
+    /// The browser sign-in window returned one or more Workspaces and their session cookies.
+    BrowserSignedIn {
+        workspace: WorkspaceKey,
+        workspaces: Vec<FoundWorkspace>,
+        cookies: BrowserCookies,
+    },
+    /// The browser sign-in didn't finish (window closed, launch failed, etc.).
+    BrowserSignInFailed {
+        workspace: WorkspaceKey,
+        reason: String,
+    },
+    /// Slack accepted `credentials` and they were stored in the keyring (with `save_warning` if the keyring
+    /// couldn't save them); ready to connect.
+    CredentialsVerified {
+        workspace: WorkspaceKey,
+        credentials: Credentials,
+        save_warning: Option<String>,
+    },
+    /// Slack refused the credentials from `:signin` (or couldn't be reached); the keyring was left alone.
+    SignInRejected {
+        workspace: WorkspaceKey,
+        reason: String,
+    },
+    /// `:signout` finished ending the session with Slack and deleting the Workspace's credentials.
+    SignedOut {
+        workspace: WorkspaceKey,
+        warning: Option<String>,
     },
     /// Saving the Virtual Workspaces, as [`Io::SaveVirtualWorkspaces`] asked, failed for this reason.
     SaveFailed(String),
@@ -105,6 +163,28 @@ pub(crate) enum Msg {
 pub(crate) enum Io {
     /// Ask a Workspace's Session for something.
     Slack(WorkspaceKey, Request),
+    /// Open a Chromium browser window to sign in to `workspace`, or reply with [`Msg::PromptSignIn`] if none can
+    /// open here.
+    StartBrowserSignIn(WorkspaceKey),
+    /// Check `credentials` with Slack and, only if accepted, save them to the keyring under `label`.
+    VerifyAndSave {
+        workspace: WorkspaceKey,
+        label: String,
+        credentials: Credentials,
+    },
+    /// Start (or replace) `workspace`'s Session and picture downloader with `credentials`.
+    Connect {
+        workspace: WorkspaceKey,
+        credentials: Credentials,
+        own_session: bool,
+    },
+    /// Stop `workspace`'s Session and downloader (for instance once Slack has refused its credentials).
+    Disconnect(WorkspaceKey),
+    /// End `workspace`'s session with Slack (when it's slackers' own) and delete its credentials from the keyring.
+    SignOut {
+        workspace: WorkspaceKey,
+        label: String,
+    },
     /// Write these Virtual Workspaces to the config file in place of those there, keeping the rest of it, and report
     /// a failure with [`Msg::SaveFailed`].
     SaveVirtualWorkspaces(Vec<VirtualWorkspace>),
@@ -145,6 +225,8 @@ pub(crate) enum Target {
         ts: Ts,
         button: Button,
     },
+    /// Picking which Workspace a label stands for when the browser held tokens for several.
+    ChooseWorkspace(usize),
 }
 
 /// A Workspace, by its place among those the user signs in to.
@@ -313,6 +395,10 @@ pub(crate) struct Slackers {
     first_unread: Option<usize>,
     /// The width each buffer was last laid out for, to lay it out again when its window's changes.
     widths: HashMap<BufferId, u16>,
+    /// Workspaces currently running a `:signin` flow (browser open or checking credentials).
+    signing_in: HashSet<WorkspaceKey>,
+    /// Workspaces found in the browser, waiting for the user to pick which one a label stands for.
+    pending_choice: Option<PendingChoice>,
 }
 
 impl Slackers {
@@ -375,6 +461,8 @@ impl Slackers {
             suggesting: true,
             first_unread: None,
             widths: HashMap::new(),
+            signing_in: HashSet::new(),
+            pending_choice: None,
         };
         app.list_sidebar();
         // Nothing is signed in to yet: nothing to ask for.
@@ -496,8 +584,65 @@ impl wcgw_kit::App for Slackers {
         let reading = self.reading_newest(kit);
         let mut effects = match msg {
             Msg::Slack(workspace, update) => self.slack(kit, workspace, update),
+            Msg::NeedsSignIn(workspace) => {
+                self.workspaces.set_phase(workspace, Phase::SignedOut);
+                Vec::new()
+            }
             Msg::CantSignIn { workspace, reason } => {
                 self.workspaces.set_phase(workspace, Phase::Failed(reason));
+                Vec::new()
+            }
+            Msg::PromptSignIn { workspace, note } => {
+                self.signing_in.remove(&workspace);
+                self.prompt_sign_in(kit, workspace, note);
+                Vec::new()
+            }
+            Msg::BrowserSignedIn {
+                workspace,
+                workspaces,
+                cookies,
+            } => self.browser_signed_in(kit, workspace, workspaces, cookies),
+            Msg::BrowserSignInFailed { workspace, reason } => {
+                self.signing_in.remove(&workspace);
+                let label = self.workspaces.label(workspace).to_owned();
+                kit.error(format!("couldn't sign in to {label}: {reason}"));
+                Vec::new()
+            }
+            Msg::CredentialsVerified {
+                workspace,
+                credentials,
+                save_warning,
+            } => {
+                self.signing_in.remove(&workspace);
+                let label = self.workspaces.label(workspace).to_owned();
+                if let Some(warning) = save_warning {
+                    kit.warn(format!(
+                        "signed in to {label}, but couldn't store credentials in the keyring: {warning}"
+                    ));
+                } else {
+                    kit.info(format!("signing in to {label}…"));
+                }
+                self.activity.clear(workspace);
+                self.workspaces.set_phase(workspace, Phase::SigningIn);
+                self.list_sidebar();
+                vec![Effect::App(Io::Connect {
+                    workspace,
+                    credentials,
+                    own_session: true,
+                })]
+            }
+            Msg::SignInRejected { workspace, reason } => {
+                self.signing_in.remove(&workspace);
+                let label = self.workspaces.label(workspace).to_owned();
+                kit.error(format!("couldn't sign in to {label}: {reason}"));
+                Vec::new()
+            }
+            Msg::SignedOut { workspace, warning } => {
+                let label = self.workspaces.label(workspace).to_owned();
+                match warning {
+                    Some(warning) => kit.warn(format!("signed out of {label} ({warning})")),
+                    None => kit.info(format!("signed out of {label}")),
+                }
                 Vec::new()
             }
             Msg::SaveFailed(reason) => {

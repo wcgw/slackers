@@ -2181,3 +2181,185 @@ fn a_workspaces_icon_shows_in_the_winbar() {
         screen(&test)
     );
 }
+
+// --- :signin and :signout (ADR 0004). ---
+
+#[test]
+fn a_workspace_without_credentials_starts_signed_out_and_says_to_signin() {
+    let mut test = starting(&["redhat", "cncf"], Vec::new(), 100, 20);
+    test.send(Msg::NeedsSignIn(W0));
+    test.send(Msg::Slack(W1, Update::SignInFailed(Error::SignedOut)));
+    assert!(shows(&test, "signed out of redhat"), "{}", screen(&test));
+    assert!(shows(&test, ":signin redhat"), "{}", screen(&test));
+    assert!(shows(&test, "signed out of cncf"), "{}", screen(&test));
+    assert!(shows(&test, ":signin cncf"), "{}", screen(&test));
+    assert!(shows(&test, "redhat signed out"), "{}", screen(&test));
+    assert!(shows(&test, "cncf signed out"), "{}", screen(&test));
+}
+
+#[test]
+fn signing_in_through_the_browser_verifies_then_connects() {
+    let mut test = starting(&["cncf"], Vec::new(), 100, 20);
+    test.send(Msg::NeedsSignIn(W0));
+    let effects = test.press(":signin cncf<CR>");
+    assert!(
+        effects.contains(&Effect::App(Io::StartBrowserSignIn(W0))),
+        "{effects:?}"
+    );
+    assert!(told(&test).contains("opening browser"), "{}", told(&test));
+
+    let found = slackers_slack::signin::parse_local_config(
+        r#"{"teams":{"T1":{"id":"T1","name":"CNCF","token":"xoxc-tok"}}}"#,
+    );
+    let effects = test.send(Msg::BrowserSignedIn {
+        workspace: W0,
+        workspaces: found,
+        cookies: BrowserCookies {
+            d: "xoxd-cookie".into(),
+            d_s: Some("ds".into()),
+        },
+    });
+    let expected = slackers_slack::Credentials::new("xoxc-tok".into(), "xoxd-cookie", Some("ds"));
+    assert!(
+        effects.contains(&Effect::App(Io::VerifyAndSave {
+            workspace: W0,
+            label: "cncf".into(),
+            credentials: expected.clone(),
+        })),
+        "{effects:?}"
+    );
+
+    let effects = test.send(Msg::CredentialsVerified {
+        workspace: W0,
+        credentials: expected.clone(),
+        save_warning: None,
+    });
+    assert!(
+        effects.contains(&Effect::App(Io::Connect {
+            workspace: W0,
+            credentials: expected,
+            own_session: true,
+        })),
+        "{effects:?}"
+    );
+    slack(&mut test, Update::Ready(Box::new(test_snapshot())));
+    assert!(shows(&test, "signed in to Test"), "{}", screen(&test));
+}
+
+#[test]
+fn several_workspaces_in_the_browser_open_a_picker() {
+    let mut test = starting(&["cncf"], Vec::new(), 100, 20);
+    test.send(Msg::NeedsSignIn(W0));
+    test.press(":signin<CR>");
+    let found = slackers_slack::signin::parse_local_config(
+        r#"{"teams":{
+            "T1":{"id":"T1","name":"Acme","token":"xoxc-acme"},
+            "T2":{"id":"T2","name":"CNCF","token":"xoxc-cncf","url":"https://cloud-native.slack.com/"}
+        }}"#,
+    );
+    test.send(Msg::BrowserSignedIn {
+        workspace: W0,
+        workspaces: found,
+        cookies: BrowserCookies {
+            d: "xoxd-1".into(),
+            d_s: None,
+        },
+    });
+    assert!(
+        shows(&test, "Which Workspace is cncf?"),
+        "{}",
+        screen(&test)
+    );
+    assert!(shows(&test, "CNCF"), "{}", screen(&test));
+    let effects = test.press("CNCF<CR>");
+    let expected = slackers_slack::Credentials::new("xoxc-cncf".into(), "xoxd-1", None);
+    assert!(
+        effects.contains(&Effect::App(Io::VerifyAndSave {
+            workspace: W0,
+            label: "cncf".into(),
+            credentials: expected,
+        })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn without_a_browser_signin_uses_masked_prompts() {
+    let mut test = starting(&["cncf"], Vec::new(), 100, 20);
+    test.send(Msg::NeedsSignIn(W0));
+    test.press(":signin cncf<CR>");
+    test.send(Msg::PromptSignIn {
+        workspace: W0,
+        note: None,
+    });
+    assert!(shows(&test, "cncf xoxc- token:"), "{}", screen(&test));
+    test.press("xoxc-secret");
+    assert!(!shows(&test, "xoxc-secret"), "masked: {}", screen(&test));
+    assert!(shows(&test, "***********"), "masked: {}", screen(&test));
+    test.press("<CR>");
+    assert!(shows(&test, "cncf d cookie:"), "{}", screen(&test));
+    test.press("xoxd-secret<CR>");
+    assert!(shows(&test, "cncf d-s cookie"), "{}", screen(&test));
+    let effects = test.press("<CR>");
+    let expected = slackers_slack::Credentials::new("xoxc-secret".into(), "xoxd-secret", None);
+    assert!(
+        effects.contains(&Effect::App(Io::VerifyAndSave {
+            workspace: W0,
+            label: "cncf".into(),
+            credentials: expected,
+        })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_failed_signin_leaves_the_existing_workspace_alone() {
+    let mut test = ready();
+    test.press(":signin test<CR>");
+    test.send(Msg::SignInRejected {
+        workspace: W0,
+        reason: "slack no longer accepts these credentials".into(),
+    });
+    assert!(
+        told(&test).contains("couldn't sign in to test"),
+        "{}",
+        told(&test)
+    );
+    assert!(shows(&test, "Test"), "still signed in: {}", screen(&test));
+}
+
+#[test]
+fn signed_out_mid_session_marks_workspace_signed_out_and_disconnects() {
+    let mut test = ready();
+    let effects = slack(&mut test, Update::SignedOut);
+    assert!(
+        effects.contains(&Effect::App(Io::Disconnect(W0))),
+        "{effects:?}"
+    );
+    assert!(told(&test).contains(":signin test"), "{}", told(&test));
+    assert!(shows(&test, "test signed out"), "{}", screen(&test));
+}
+
+#[test]
+fn signout_clears_the_workspace_and_asks_runtime_to_end_its_session() {
+    let mut test = ready();
+    let effects = test.press(":signout test<CR>");
+    assert!(
+        effects.contains(&Effect::App(Io::SignOut {
+            workspace: W0,
+            label: "test".into(),
+        })),
+        "{effects:?}"
+    );
+    assert!(shows(&test, "test signed out"), "{}", screen(&test));
+    assert!(
+        !shows(&test, "# random"),
+        "conversations cleared: {}",
+        screen(&test)
+    );
+    test.send(Msg::SignedOut {
+        workspace: W0,
+        warning: None,
+    });
+    assert_eq!(told(&test), "signed out of test");
+}
