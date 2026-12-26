@@ -44,8 +44,9 @@ or `cargo build --release` and run `target/release/slackers`.
 
 slackers signs in to each Workspace as Slack's web client does, with a Slack session of its own (see
 [ADR 0001](docs/adr/0001-slack-session-token-auth.md) and
-[ADR 0004](docs/adr/0004-a-slack-session-of-its-own.md)). Credentials live only in your system keyring, never in a
-file.
+[ADR 0004](docs/adr/0004-a-slack-session-of-its-own.md)). Credentials live in your system keyring. On macOS,
+slackers uses the Keychain API directly. If an earlier version saved a truncated token or cookie, run
+`:signin WORKSPACE` again to replace it.
 
 List your Workspaces in `config.toml` (below), start slackers, and run:
 

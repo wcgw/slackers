@@ -27,8 +27,9 @@ What keeps it as safe as copying the credentials by hand:
   not over a TCP port, which any local process could connect to while the browser holds the new session.
 - **Only Slack's.** It reads the `d` and `d-s` cookies of `slack.com`, and runs its one script only in a tab on a
   `slack.com` page.
-- **The keyring, as before.** The token and the cookies live only there. They reach the keyring's tool on its input,
-  never on a command line where `ps` would show them, and are never logged.
+- **The keyring, as before.** On Linux, slackers sends secrets to `secret-tool` on standard input. On macOS, it
+  passes the bytes directly to the Keychain through the Security framework because the interactive `security`
+  tool can truncate long values. Secrets never appear in command-line arguments or logs.
 
 Without a Chromium-based browser (Chrome, Chromium, Brave, Edge, Vivaldi; `browser = "…"` in the config names one), or
 without a display, as over SSH, `:signin` asks for the token and the cookies in masked prompts and stores them itself.

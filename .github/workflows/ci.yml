@@ -12,7 +12,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # The checks every wcgw app runs, as wcgw-kit does: format, lints as errors and tests on Linux, against the
-# locked dependencies; a build on macOS, which is best effort.
+# locked dependencies. Also build and exercise the native Keychain on macOS.
 jobs:
   lint:
     name: Format and lints
@@ -47,3 +47,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace --locked
+      - name: Test Keychain storage with long credentials
+        run: cargo test --locked -p slackers credentials::keychain -- --include-ignored
