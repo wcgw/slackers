@@ -265,6 +265,9 @@ impl Browser {
             .arg("--no-default-browser-check")
             .arg("--disable-sync")
             .arg("--disable-extensions")
+            // Callers use the cookies they read once this browser is gone. Without this, a site can tie its session
+            // to a key that only this browser holds (Device Bound Session Credentials).
+            .arg("--disable-features=DeviceBoundSessions")
             .arg("--new-window")
             .arg(url)
             .stdin(Stdio::null())
@@ -829,6 +832,10 @@ pub(crate) mod tests {
         assert!(!profile_path.exists(), "temporary profile must be removed");
         let args = fs::read_to_string(&record).unwrap();
         assert!(args.contains("--remote-debugging-pipe"), "{args}");
+        assert!(
+            args.contains("--disable-features=DeviceBoundSessions"),
+            "{args}"
+        );
         assert!(
             args.contains(&format!("--user-data-dir={}", profile_path.display())),
             "{args}"

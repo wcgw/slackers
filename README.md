@@ -65,6 +65,11 @@ present), closes the window, deletes the profile, checks the credentials with Sl
 signs in. Each Workspace gets its own Slack session, so signing in or out in your regular browser doesn't disturb
 slackers.
 
+Slack ties the sessions Chrome and Edge make to the browser that made them
+([Device Bound Session Credentials](https://slack.com/help/articles/56154497058195)), so slackers turns that off in the
+window it opens, and only there. Its session then lacks that protection: whoever copies the token and cookie out of
+your keyring can use them on another machine.
+
 `:signout WORKSPACE` ends that Workspace's session with Slack and deletes its credentials from the keyring.
 
 ### Without a browser (or over SSH)
@@ -72,7 +77,8 @@ slackers.
 Without a Chromium-based browser or a display (or with `:signin! WORKSPACE`), `:signin` asks for the token and
 cookies in masked prompts and stores them in the keyring itself. To copy them from another browser:
 
-1. In your browser, sign in to the Workspace, then open <https://app.slack.com>.
+1. In Firefox, sign in to the Workspace, then open <https://app.slack.com>. Slack refuses cookies copied from Chrome
+   or Edge (`dbsc_cookie_invalid`).
 2. Open the developer tools.
 3. **Token** (`xoxc-…`): in the console, run
    `Object.values(JSON.parse(localStorage.localConfig_v2).teams).map(t => [t.name, t.token])`.

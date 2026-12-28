@@ -9,6 +9,10 @@ pub enum Error {
     /// Slack no longer accepts the credentials, typically because the session ended or was revoked.
     #[error("slack no longer accepts these credentials")]
     SignedOut,
+    /// The session only works in the browser it was made in, which holds the key Slack ties it to (Device Bound
+    /// Session Credentials). Chrome and Edge make such sessions; Firefox doesn't.
+    #[error("slack tied this session to its browser: sign in again, or copy one from Firefox")]
+    DeviceBound,
     /// Slack answered, but refused: `code` is its error code, such as `channel_not_found`.
     #[error("slack refused {method}: {code}")]
     Refused {
@@ -37,6 +41,7 @@ impl Error {
         match code {
             "invalid_auth" | "not_authed" | "account_inactive" | "token_revoked"
             | "token_expired" => Self::SignedOut,
+            "dbsc_cookie_invalid" => Self::DeviceBound,
             _ => Self::Refused {
                 method,
                 code: code.to_owned(),
@@ -62,7 +67,7 @@ impl From<reqwest::Error> for Error {
 impl PartialEq for Error {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::SignedOut, Self::SignedOut) => true,
+            (Self::SignedOut, Self::SignedOut) | (Self::DeviceBound, Self::DeviceBound) => true,
             (
                 Self::Refused { method, code },
                 Self::Refused {
@@ -104,5 +109,16 @@ mod tests {
             Error::unexpected("users.info", parse("x"))
         );
         assert_ne!(Error::SignedOut, Error::refused("chat.postMessage", "nope"));
+    }
+
+    #[test]
+    fn a_session_tied_to_its_browser_says_what_to_do() {
+        let error = Error::refused("auth.test", "dbsc_cookie_invalid");
+        assert_eq!(
+            error.to_string(),
+            "slack tied this session to its browser: sign in again, or copy one from Firefox"
+        );
+        assert_eq!(error, error.clone());
+        assert_ne!(error, Error::SignedOut);
     }
 }

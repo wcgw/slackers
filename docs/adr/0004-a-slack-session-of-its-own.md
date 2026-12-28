@@ -68,6 +68,12 @@ nothing of Slack.
   signed in this way. The notice "signed out: copy a fresh d cookie from the browser into the keyring" becomes
   "signed out: `:signin WORKSPACE`". The README's sign-in section shrinks to `:signin`, with the manual steps as the
   fallback.
+- Slack ties the sessions Chrome and Edge have made since 2026-11-16 to a key the browser holds
+  ([Device Bound Session Credentials](https://slack.com/help/articles/56154497058195)), and refuses their cookies
+  elsewhere with `dbsc_cookie_invalid`. The profile is deleted, and the key with it, so slackers launches the browser
+  with `--disable-features=DeviceBoundSessions` to get an ordinary session. That gives up the protection for slackers'
+  session: credentials stolen from the keyring work on another machine. An org may not want that, and Slack or
+  Chromium can end it. The user's own browser keeps the protection.
 - Slack lists one more session per Workspace, and may notify the user of each new sign-in. "Sign out of all other
   sessions" in Slack signs slackers out too. An org that limits how long sessions last asks for `:signin` that often.
 
